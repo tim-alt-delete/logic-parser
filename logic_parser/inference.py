@@ -11,11 +11,15 @@ are provided:
   - Rule-based proof search: `prove` tries to derive the conclusion from the
     premises using classic rules of inference (Modus Ponens, Modus Tollens,
     Hypothetical/Disjunctive Syllogism, Simplification, Conjunction, Addition,
-    Double Negation, De Morgan's, Biconditional Elimination). This produces a
-    human-readable step-by-step proof when it succeeds, but the rule set here
-    has no indirect/conditional proof, so it is NOT complete: a valid argument
-    may still come back with no proof found. Treat `is_valid_argument` as the
-    ground truth and `prove` as a best-effort explanation.
+    Double Negation, De Morgan's, Biconditional Elimination), plus
+    goal-directed Conditional Proof and Indirect Proof (reductio ad
+    absurdum). This covers the common CP/IP patterns from standard
+    propositional logic exercises and produces a human-readable
+    step-by-step proof, but it is still not guaranteed complete in general
+    (it has no proof-by-cases rule, for example). Treat `is_valid_argument`
+    as the ground truth (a simple brute-force check) and `prove` as the
+    human-readable explanation -- a None result means no proof was found,
+    not that the argument is invalid.
 
 Soundness is not decidable from a formula alone: it also requires the actual
 truth values of the atomic propositions involved, which the caller supplies
@@ -26,7 +30,7 @@ premise evaluates to True under that assignment.
 import itertools
 from dataclasses import dataclass
 
-from parser import And, Expr, Iff, Implies, Not, Or, Var
+from .parser import And, Expr, Iff, Implies, Not, Or, Var
 
 
 # --- Evaluation --------------------------------------------------------------
@@ -149,10 +153,32 @@ class ProofStep:
   rule: str
   premises: tuple
   conclusion: Expr
+  # Nested steps for Conditional Proof / Indirect Proof: the derivation that
+  # happens under the temporary assumption, shown for explanatory purposes.
+  subproof: tuple = ()
 
   def __str__(self):
+    if self.rule == 'Conditional Proof':
+      assumption = self.premises[0]
+      return (f'{self.conclusion}   '
+              f'[Conditional Proof: assume {assumption}, derive {self.conclusion.right}]')
+    if self.rule == 'Indirect Proof':
+      assumption = self.premises[0]
+      return f'{self.conclusion}   [Indirect Proof: assume {assumption}, derive a contradiction]'
     used = ', '.join(str(p) for p in self.premises)
     return f'{self.conclusion}   [{self.rule}: {used}]'
+
+
+def format_proof(steps, indent=0):
+  """Render a list of ProofSteps as readable lines, indenting any nested
+  Conditional Proof / Indirect Proof subproofs underneath their step."""
+  lines = []
+  pad = '  ' * indent
+  for i, step in enumerate(steps, 1):
+    lines.append(f'{pad}{i}. {step}')
+    if step.subproof:
+      lines.extend(format_proof(list(step.subproof), indent + 1))
+  return lines
 
 
 def _subformulas(expr):
@@ -293,7 +319,7 @@ def _reconstruct_proof(derivations, conclusion):
     visited.add(expr)
     step = derivations.get(expr)
     if step is None:
-      return  # a premise: nothing to record
+      return  # a premise/assumption: nothing to record
     for used in step.premises:
       visit(used)
     ordered.append(step)
@@ -302,37 +328,141 @@ def _reconstruct_proof(derivations, conclusion):
   return ordered
 
 
-def prove(premises, conclusion, max_iterations=1000):
-  """Best-effort search for a step-by-step proof of conclusion from premises
-  using classic rules of inference.
+def _find_contradiction(derivations):
+  """Return (f, !f) if some fact and its negation are both derived, else None."""
+  facts = set(derivations)
+  for f in facts:
+    if Not(f) in facts:
+      return (f, Not(f))
+  return None
+
+
+def _flat_closure(derivations, pool, budget):
+  """Apply the flat (assumption-free) rules to a fixpoint, mutating and
+  returning `derivations`. `budget` is a one-element list used as a shared,
+  mutable step counter so nested recursive calls share the same cap."""
+  while budget[0] > 0:
+    facts = frozenset(derivations)
+    new_steps = []
+    seen_conclusions = set()
+    for rule in _RULES:
+      for step in rule(facts, pool):
+        if step.conclusion not in derivations and step.conclusion not in seen_conclusions:
+          new_steps.append(step)
+          seen_conclusions.add(step.conclusion)
+    if not new_steps:
+      return derivations
+    for step in new_steps:
+      if budget[0] <= 0:
+        return derivations
+      derivations[step.conclusion] = step
+      budget[0] -= 1
+  return derivations
+
+
+def _prove_goal(derivations, pool, goal, depth, budget, in_progress):
+  """Goal-directed search for `goal`, extending `derivations` in place.
+
+  Tries the flat rules first; if that's not enough and `goal` is an
+  implication, applies Conditional Proof (assume the antecedent, recurse on
+  the consequent); otherwise applies Indirect Proof (assume the negation of
+  `goal`, recurse looking for any contradiction). Returns the (now
+  goal-containing) `derivations` dict on success, else None.
+  """
+  _flat_closure(derivations, pool, budget)
+  if goal in derivations:
+    return derivations
+  if depth <= 0 or budget[0] <= 0:
+    return None
+
+  key = (frozenset(derivations), goal)
+  if key in in_progress:
+    return None
+  in_progress = in_progress | {key}
+
+  if isinstance(goal, Implies):
+    sub = dict(derivations)
+    sub.setdefault(goal.left, None)
+    sub = _prove_goal(sub, pool, goal.right, depth - 1, budget, in_progress)
+    if sub is None:
+      return None
+    subproof = _reconstruct_proof(sub, goal.right)
+    derivations[goal] = ProofStep('Conditional Proof', (goal.left,), goal, subproof=tuple(subproof))
+    return derivations
+
+  negation = goal.operand if isinstance(goal, Not) else Not(goal)
+  sub = dict(derivations)
+  sub.setdefault(negation, None)
+  sub = _expand_with_conditionals(sub, pool, depth - 1, budget, in_progress)
+  contradiction = _find_contradiction(sub)
+  if contradiction is None:
+    return None
+  f, not_f = contradiction
+  steps = _reconstruct_proof(sub, f)
+  for step in _reconstruct_proof(sub, not_f):
+    if step not in steps:
+      steps.append(step)
+  derivations[goal] = ProofStep('Indirect Proof', (negation,), goal, subproof=tuple(steps))
+  return derivations
+
+
+def _expand_with_conditionals(derivations, pool, depth, budget, in_progress):
+  """Flat-rule fixpoint, plus (bounded, goal-directed) Conditional Proof for
+  any implications in `pool` that are still missing -- repeated until no
+  further progress. Only implications are tried as speculative lemmas here:
+  Conditional Proof only applies to them, and trying Indirect Proof on every
+  other pool member (every bare variable, conjunction, etc.) would waste the
+  search budget on goals nothing actually depends on.
+  """
+  while True:
+    _flat_closure(derivations, pool, budget)
+    if depth <= 0 or budget[0] <= 0:
+      return derivations
+    facts = frozenset(derivations)
+    progressed = False
+    for candidate in pool:
+      if not isinstance(candidate, Implies) or candidate in derivations:
+        continue
+      key = (facts, candidate)
+      if key in in_progress:
+        continue
+      result = _prove_goal(dict(derivations), pool, candidate, depth - 1, budget, in_progress | {key})
+      if result is not None:
+        derivations[candidate] = result[candidate]
+        progressed = True
+        break  # re-run the flat closure with the new lemma before trying more
+    if not progressed:
+      return derivations
+
+
+def prove(premises, conclusion, max_depth=4, max_steps=2000):
+  """Search for a step-by-step proof of conclusion from premises.
+
+  Combines classic rules of inference (Modus Ponens, Modus Tollens, etc.)
+  with goal-directed Conditional Proof and Indirect Proof (reductio ad
+  absurdum). Both are applied only to the actual goal being sought at each
+  step (never speculatively to unrelated formulas), which keeps the search
+  fast and its result independent of set/dict iteration order. This handles
+  the common Conditional-Proof and Indirect-Proof patterns from standard
+  propositional logic exercises, bounded by `max_depth` (nesting of
+  hypothetical sub-proofs) and `max_steps` (total derived facts across the
+  whole search) as safety caps against runaway search on large formulas.
 
   Returns a list of ProofSteps (possibly empty, if the conclusion is itself
-  one of the premises) on success, or None if no proof was found with the
-  available rules within max_iterations. A None result does NOT mean the
-  argument is invalid -- check `is_valid_argument` for a decisive answer.
+  one of the premises) on success, or None if no proof was found within the
+  given bounds. A None result does NOT mean the argument is invalid --
+  check `is_valid_argument` for a decisive answer.
   """
   premises = list(premises)
-  derivations = {p: None for p in premises}
-  if conclusion in derivations:
+  if conclusion in premises:
     return []
 
   pool = _build_pool(premises, conclusion)
-
-  for _ in range(max_iterations):
-    new_steps = []
-    facts = set(derivations)
-    for rule in _RULES:
-      for step in rule(facts, pool):
-        if step.conclusion not in derivations:
-          new_steps.append(step)
-    if not new_steps:
-      return None  # fixpoint reached, nothing new derivable
-    for step in new_steps:
-      if step.conclusion not in derivations:
-        derivations[step.conclusion] = step
-    if conclusion in derivations:
-      return _reconstruct_proof(derivations, conclusion)
-  return None
+  budget = [max_steps]
+  derivations = _prove_goal({p: None for p in premises}, pool, conclusion, max_depth, budget, frozenset())
+  if derivations is None:
+    return None
+  return _reconstruct_proof(derivations, conclusion)
 
 
 # --- Putting it together --------------------------------------------------
@@ -356,7 +486,7 @@ class ArgumentReport:
       lines.append(f'Counterexample: {self.counterexample}')
     elif self.proof is not None:
       lines.append('Proof:')
-      lines.extend(f'  {i}. {step}' for i, step in enumerate(self.proof, 1))
+      lines.extend(f'  {line}' for line in format_proof(self.proof))
     else:
       lines.append('Proof: none found by the available inference rules '
                     '(the argument is still valid, per the truth table)')
@@ -383,7 +513,7 @@ def analyze_argument(premises, conclusion, assignment=None):
 
 
 if __name__ == '__main__':
-  from parser import parse
+  from .parser import parse
 
   def p(s):
     return parse(s)
@@ -399,3 +529,9 @@ if __name__ == '__main__':
 
   print('\n--- Unsound: valid argument, but premise "p" is actually false ---')
   print(analyze_argument([p('p -> q'), p('p')], p('q'), assignment={'p': False, 'q': True}))
+
+  print('\n--- Exportation (valid, needs Conditional Proof) ---')
+  print(analyze_argument([p('p -> (q -> r)')], p('(p & q) -> r')))
+
+  print('\n--- Reductio ad absurdum (valid, needs Indirect Proof) ---')
+  print(analyze_argument([p('!p -> q'), p('!p -> !q')], p('p')))

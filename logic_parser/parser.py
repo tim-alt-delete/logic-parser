@@ -15,7 +15,7 @@ Produces an AST of Var / Not / And / Or / Implies / Iff nodes.
 
 from dataclasses import dataclass
 
-from lexer import LexError, TokenType, tokenize
+from .lexer import LexError, TokenType, tokenize
 
 
 class ParseError(Exception):
